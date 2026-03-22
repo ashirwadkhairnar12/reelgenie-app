@@ -1,0 +1,33 @@
+# ══════════════════════════════════════════════════════════════
+# ReelGenie — requirements.txt
+# No pinned versions — installs faster, fewer conflicts
+# Install: pip install -r requirements.txt
+# ══════════════════════════════════════════════════════════════
+
+# Web framework
+streamlit
+
+# AI — Gemini
+google-generativeai
+
+# TMDB / HTTP
+requests
+
+# Data & ML
+pandas
+numpy
+scikit-learn
+
+# Database
+mysql-connector-python
+python-dotenv
+
+# Auth
+bcrypt
+
+# Charts
+plotly
+
+# Utilities
+markdown
+Pillow

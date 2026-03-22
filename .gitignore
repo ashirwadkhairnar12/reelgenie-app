@@ -1,0 +1,40 @@
+# ══════════════════════════════════════════════════════════════
+# ReelGenie — .gitignore
+# ══════════════════════════════════════════════════════════════
+
+# Environment & secrets — NEVER commit these
+.env
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyc
+.Python
+env/
+venv/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Streamlit
+.streamlit/secrets.toml
+
+# Data & cache
+*.db
+*.sqlite
+cache/
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+

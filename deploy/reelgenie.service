@@ -1,0 +1,48 @@
+# ══════════════════════════════════════════════════════════════
+# deploy/reelgenie.service
+# Keeps ReelGenie running 24/7, auto-restarts on crash
+#
+# HOW TO USE:
+#   sudo cp deploy/reelgenie.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable reelgenie
+#   sudo systemctl start reelgenie
+#
+# Useful commands:
+#   sudo systemctl status reelgenie     ← check if running
+#   sudo systemctl restart reelgenie    ← restart after code changes
+#   sudo journalctl -u reelgenie -f     ← live logs
+# ══════════════════════════════════════════════════════════════
+
+[Unit]
+Description=ReelGenie Movie Recommendation App
+After=network.target mysql.service
+Wants=mysql.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/reelgenie
+
+# Load .env variables into the service environment
+EnvironmentFile=/home/ubuntu/reelgenie/.env
+
+# Use the venv Python if you created one, otherwise system Python
+ExecStart=/usr/local/bin/streamlit run app.py \
+    --server.port=8501 \
+    --server.address=0.0.0.0 \
+    --server.headless=true \
+    --browser.gatherUsageStats=false
+
+# Auto-restart on failure
+Restart=always
+RestartSec=5
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=reelgenie
+
+[Install]
+WantedBy=multi-user.target
+
