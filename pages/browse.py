@@ -1,28 +1,21 @@
 # ══════════════════════════════════════════════════════════════
-# pages/browse.py — FIXED
-# Pagination buttons ONLY below cards (inside render_cards)
-# No duplicate prev/next above results
+# pages/discover.py — FIXED
+# All search bars use smart_search / intent-aware search
 # ══════════════════════════════════════════════════════════════
 
 import streamlit as st
 import pandas as pd
+import random
+from services.recommender import engine
 from services import ai_service, user_service, tmdb_service
 from components.cards import render_cards, personalise_toggle
-from utils.helpers import get_user_id, get_region
-from config.settings import DECADES
+from utils.helpers import get_user_id
+from config.settings import ALL_GENRES, LANGUAGES, MOOD_MAP, AWARD_KEYWORDS, RUNTIME_OPTS, GENRE_ID_MAP
 
-
-def show() -> None:
-    st.markdown('## 📺 Browse')
-    user_id = get_user_id()
-    profile = user_service.get_full_profile(user_id)
-    is_on   = personalise_toggle('browse', profile)
-    tabs    = st.tabs(['🔥 Trending', '🌟 Top Rated', '🔔 Coming Soon', '🕰️ Decades', '📚 Collections'])
-    with tabs[0]: _trending(user_id, profile, is_on)
-    with tabs[1]: _top_rated()
-    with tabs[2]: _coming_soon()
-    with tabs[3]: _decades()
-    with tabs[4]: _collections(user_id, profile, is_on)
+for _k in ['disc_genre_res', 'disc_mood_res', 'disc_title_res', 'disc_lang_res',
+           'disc_cast_res', 'disc_award_res', 'disc_runtime_res']:
+    if _k in st.session_state and not isinstance(st.session_state[_k], dict):
+        del st.session_state[_k]
 
 
 def _safe(key: str):
@@ -32,250 +25,324 @@ def _safe(key: str):
     return None
 
 
-# ─────────────────────────────────────────────────────────────
-# TRENDING
-# Load button only — pagination handled inside render_cards
-# ─────────────────────────────────────────────────────────────
-def _trending(user_id, profile, is_on):
-    media = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='tr_media')
+def show() -> None:
+    st.markdown('## 🔍 Discover')
+    user_id = get_user_id()
+    profile = user_service.get_full_profile(user_id)
+    is_on   = personalise_toggle('discover', profile)
+    tabs    = st.tabs(['🔍 By Title', '🎭 Genre & Mood', '🌐 Language', '🎬 Cast', '🏆 Awards', '⏱️ Runtime'])
+    with tabs[0]: _by_title(user_id, profile, is_on)
+    with tabs[1]: _genre_mood(user_id, profile, is_on)
+    with tabs[2]: _language()
+    with tabs[3]: _cast(user_id, profile, is_on)
+    with tabs[4]: _awards(user_id, profile, is_on)
+    with tabs[5]: _runtime()
 
-    if st.button('🔥 Load / Refresh Trending', type='primary',
-                 key='btn_trending', use_container_width=True):
-        with st.spinner('Fetching trending...'):
-            raw  = tmdb_service.fetch_trending('all', 'week')
-            raw2 = tmdb_service.fetch_trending('all', 'day')
-            all_items = raw + raw2
-            seen = set(); items = []
-            for item in all_items:
-                tid = item.get('id')
-                if tid not in seen: seen.add(tid); items.append(item)
 
-            # Supplement with discover for more variety
-            for m in (['movie', 'tv'] if media == 'All' else
-                      ['movie'] if '🎬' in media else ['tv']):
-                for pg in [1, 2]:
-                    data = tmdb_service.tmdb_get(
-                        'discover/' + m,
-                        {'sort_by': 'popularity.desc', 'page': pg},
-                        tmdb_service.CACHE_TTL_TRENDING
-                    )
-                    for item in data.get('results', []):
-                        item['media_type'] = m
-                        tid = item.get('id')
-                        if tid not in seen: seen.add(tid); items.append(item)
+def _by_title(user_id, profile, is_on):
+    st.caption('Search by title, keyword, theme or franchise. Works with year hints too — e.g. "From 2022", "Batman 1989"')
+    c1, c2 = st.columns([3, 1])
+    with c1:
+        title = st.text_input('Search', placeholder='e.g. From 2022, Harry Potter, space adventure...',
+                              label_visibility='collapsed', key='disc_title_inp')
+    with c2:
+        search = st.button('🔍 Search', use_container_width=True, type='primary', key='btn_disc_title')
 
-            rows = []
-            for item in items:
-                m = item.get('media_type', 'movie')
-                if media == '🎬 Movies' and m != 'movie': continue
-                if media == '📺 Shows'  and m != 'tv':    continue
-                rows.append(tmdb_service.build_row(item, m))
+    c1, c2, c3 = st.columns(3)
+    with c1: media      = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='disc_media_sel')
+    with c2: min_rating = st.slider('Min rating', 0.0, 9.0, 0.0, 0.5, key='disc_rating_sl')
+    with c3: n_results  = st.slider('Results', 5, 30, 15, key='disc_n_sl')
+    year_from, year_to  = st.slider('Year range', 1900, 2026, (1990, 2026), key='disc_years_sl')
 
-            note = ''
-            if rows and is_on and profile.get('top_liked_genres'):
+    if search and title.strip():
+        with st.spinner('Searching "' + title + '"...'):
+            # smart_search handles intent: "From 2022" → FROM (tv show)
+            result   = tmdb_service.smart_search(title, media)
+            rows     = result['results']
+            r_type   = result['type']
+
+            # Apply filters
+            filtered = []
+            for row in rows:
+                if row['rating'] < min_rating: continue
+                try:
+                    y = int(row['year'])
+                    if not (year_from <= y <= year_to): continue
+                except (ValueError, TypeError):
+                    pass
+                filtered.append(row)
+
+            # Supplement with TF-IDF engine matches
+            try:
+                intent = result.get('intent', {})
+                clean  = intent.get('clean_title', title) if intent else title
+                tfidf  = engine.get_by_title(clean, top_n=15, min_rating=min_rating,
+                                             media_filter=media,
+                                             year_from=year_from, year_to=year_to)
+                if not tfidf.empty:
+                    seen_t = {r['title'] for r in filtered}
+                    for _, row in tfidf.iterrows():
+                        if row['title'] not in seen_t:
+                            filtered.append(row.to_dict())
+                            seen_t.add(row['title'])
+            except Exception:
+                pass
+
+            # Profile boost
+            if is_on and profile.get('liked_genres') and filtered:
+                def boost(r):
+                    sc = float(r.get('rating', 5)) / 10
+                    for g in (r.get('genres_list') or []):
+                        sc += 0.1 * profile['liked_genres'].get(g, 0)
+                        sc -= 0.15 * profile.get('disliked_genres', {}).get(g, 0)
+                    return sc
+                filtered.sort(key=boost, reverse=True)
+
+            filtered = filtered[:n_results]
+
+            expl = ''
+            if is_on and filtered:
                 try:
                     ctx  = user_service.get_profile_context(user_id)
-                    note = ai_service.trending_pick(
-                        pd.DataFrame(rows[:5]).to_dict('records'), ctx)
-                except Exception: note = ''
+                    expl = ai_service.explain_recommendations(title, filtered[:3], ctx)
+                except Exception:
+                    expl = ''
 
-            if rows:
-                rdf = pd.DataFrame(rows).drop_duplicates('tmdb_id').reset_index(drop=True)
-                st.session_state['br_trending'] = {'df': rdf, 'note': note}
-                # Reset page counter so we start at page 1
-                st.session_state['card_page_br_trending'] = 1
-            else:
-                st.session_state['br_trending'] = None
+            label = ('📚 ' + result['collection']['name'] if r_type == 'collection' else
+                     '🎬 Films — ' + (result['person_name'] or title) if r_type == 'person' else
+                     '🔍 Results for "' + title + '"')
 
-    d = _safe('br_trending')
+            st.session_state['disc_title_res'] = {
+                'df':    pd.DataFrame(filtered).drop_duplicates('tmdb_id').reset_index(drop=True) if filtered else pd.DataFrame(),
+                'seed':  title,
+                'expl':  expl,
+                'label': label,
+                'type':  r_type,
+            }
+
+    d = _safe('disc_title_res')
     if d:
-        if d.get('note'): st.info('🤖 ' + d['note'])
-        # render_cards handles prev/next internally — shows below last card
-        render_cards(d['df'], '🔥 Trending', max_cards=10, key_context='br_trending')
-    elif d is None and 'br_trending' in st.session_state:
-        st.info('No results.')
+        if d.get('type') == 'collection': st.success('📚 Found official collection!')
+        elif d.get('type') == 'person':   st.info('🎬 Showing filmography')
+        if d.get('expl'):
+            with st.expander('🤖 Why these?', expanded=False):
+                st.markdown(d['expl'])
+        if d['df'].empty:
+            st.info('No results found. Try different keywords.')
+        else:
+            render_cards(d['df'], d.get('label', ''), max_cards=10, key_context='disc_title')
 
 
-# ─────────────────────────────────────────────────────────────
-# TOP RATED
-# ─────────────────────────────────────────────────────────────
-def _top_rated():
-    c1, c2 = st.columns(2)
-    with c1: year_sel = st.selectbox('Year', ['Both', '2026', '2025', 'All time'], key='top_year')
-    with c2: media    = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='top_media')
+def _genre_mood(user_id, profile, is_on):
+    t1, t2 = st.tabs(['🎭 By Genre', '🔮 By Mood'])
 
-    if st.button('🌟 Load / Refresh Top Rated', type='primary',
-                 key='btn_top', use_container_width=True):
-        with st.spinner('Loading...'):
-            years  = ([2025, 2026]    if year_sel == 'Both' else
-                       [int(year_sel)] if year_sel.isdigit() else [None])
-            medias = (['movie', 'tv'] if media == 'All' else
-                       ['tv']          if '📺' in media else ['movie'])
-            rows = []; seen = set()
-            # Fetch multiple pages for enough content
-            for year in years:
-                for m in medias:
-                    for pg in [1, 2, 3]:
-                        results = tmdb_service.fetch_top_rated_page(m, year if year else None, pg)
-                        for item in results:
-                            row = tmdb_service.build_row(item, m)
-                            if row['title'] not in seen:
-                                seen.add(row['title']); rows.append(row)
+    with t1:
+        default_genre = (profile.get('top_liked_genres', ['Action'])[0]
+                         if is_on and profile.get('top_liked_genres') else 'Action')
+        default_genre = default_genre if default_genre in ALL_GENRES else 'Action'
+        c1, c2 = st.columns(2)
+        with c1: genre = st.selectbox('Genre', ALL_GENRES, index=ALL_GENRES.index(default_genre), key='gm_genre_sel')
+        with c2: media = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='gm_media_sel')
+        c3, c4 = st.columns(2)
+        with c3: min_r   = st.slider('Min rating', 0.0, 9.0,
+                                     float(profile.get('avg_rating_pref', 6.0)) if is_on else 6.0,
+                                     0.5, key='gm_rating_sl')
+        with c4: sort_by = st.radio('Sort by', ['rating', 'popularity', 'random mix'],
+                                    horizontal=True, key='gm_sort_rb')
+        yr = st.slider('Year range', 1900, 2026, (1990, 2026), key='gm_years_sl')
+        n  = st.slider('Results', 3, 20, 10, key='gm_n_sl')
+        if st.button('🔍 Browse Genre', type='primary', key='btn_genre'):
+            with st.spinner('Loading...'):
+                sort    = 'popularity' if sort_by == 'popularity' else 'rating'
+                results = engine.get_by_genre(genre, n, min_r, sort, media, yr[0], yr[1])
+                st.session_state['disc_genre_res'] = {'df': results, 'label': '🎭 Top ' + genre}
+        d = _safe('disc_genre_res')
+        if d and d.get('df') is not None:
+            render_cards(d['df'], d['label'], max_cards=10, key_context='disc_genre')
 
-            if rows:
-                rdf   = (pd.DataFrame(rows).drop_duplicates('tmdb_id')
-                         .sort_values('rating', ascending=False)
-                         .head(60).reset_index(drop=True))
-                label = ('🌟 Top Rated' +
-                         (' ' + year_sel if year_sel != 'All time' else ' — All Time'))
-                st.session_state['br_top'] = {'df': rdf, 'label': label}
-                st.session_state['card_page_br_top'] = 1
+    with t2:
+        c1, c2 = st.columns(2)
+        with c1: mood  = st.selectbox('Mood', list(MOOD_MAP.keys()), key='mood_mood_sel')
+        with c2: media = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='mood_media_sel')
+        min_r    = st.slider('Min rating', 0.0, 9.0, 6.5, 0.5, key='mood_rating_sl')
+        yr_range = st.slider('Year range', 1900, 2026, (1990, 2026), key='mood_years_sl')
+        ai_note  = st.checkbox('🤖 AI mood note', value=False, key='mood_ai_cb')
+        if st.button('🔮 Find by Mood', type='primary', key='btn_mood'):
+            with st.spinner('Loading...'):
+                genres = MOOD_MAP[mood]
+                frames = [engine.get_by_genre(g, 4, min_r, 'rating', media, yr_range[0], yr_range[1]) for g in genres]
+                valid  = [f for f in frames if f is not None and not f.empty]
+                if valid:
+                    combined = pd.concat(valid).drop_duplicates('tmdb_id').sample(frac=1).head(10).reset_index(drop=True)
+                    note = ''
+                    if ai_note:
+                        try:
+                            ctx  = user_service.get_profile_context(user_id) if is_on else ''
+                            note = ai_service.mood_note(mood, genres, ctx)
+                        except Exception: note = ''
+                    st.session_state['disc_mood_res'] = {'df': combined, 'label': '🔮 ' + mood, 'note': note}
+                else:
+                    st.session_state['disc_mood_res'] = {'df': None, 'label': '', 'note': ''}
+        d = _safe('disc_mood_res')
+        if d:
+            if d.get('df') is not None:
+                if d.get('note'): st.info('🤖 ' + d['note'])
+                render_cards(d['df'], d['label'], max_cards=10, key_context='disc_mood')
             else:
-                st.session_state['br_top'] = None
-
-    d = _safe('br_top')
-    if d:
-        render_cards(d['df'], d['label'], max_cards=10, key_context='br_top')
-    elif d is None and 'br_top' in st.session_state:
-        st.info('No results.')
+                st.info('No results found.')
 
 
-# ─────────────────────────────────────────────────────────────
-# COMING SOON
-# ─────────────────────────────────────────────────────────────
-def _coming_soon():
-    from datetime import date
+def _language():
     c1, c2 = st.columns(2)
-    with c1: media  = st.selectbox('Type', ['🎬 Movies', '📺 Shows'], key='cs_media')
-    with c2: region = get_region()
-
-    if st.button('🔔 Load / Refresh Coming Soon', type='primary',
-                 key='btn_coming', use_container_width=True):
-        with st.spinner('Loading...'):
-            m    = 'tv' if '📺' in media else 'movie'
-            rows = []
-            seen = set()
-            # Fetch multiple pages for pagination content
-            for pg in [1, 2, 3]:
-                data = tmdb_service.tmdb_get('discover/' + m, {
-                    'primary_release_date.gte': date.today().strftime('%Y-%m-%d'),
-                    'sort_by': 'popularity.desc',
-                    'page': pg, 'region': region,
-                })
-                for item in data.get('results', []):
-                    row = tmdb_service.build_row(item, m)
-                    if row['title'] not in seen:
-                        seen.add(row['title']); rows.append(row)
-            if rows:
-                rdf = (pd.DataFrame(rows).drop_duplicates('tmdb_id')
-                       .sort_values('popularity', ascending=False)
-                       .head(60).reset_index(drop=True))
-                st.session_state['br_coming'] = {'df': rdf}
-                st.session_state['card_page_br_coming'] = 1
-            else:
-                st.session_state['br_coming'] = None
-
-    d = _safe('br_coming')
-    if d:
-        render_cards(d['df'], '🔔 Coming Soon', max_cards=10, key_context='br_coming')
-    elif d is None and 'br_coming' in st.session_state:
-        st.info('No upcoming titles found.')
-
-
-# ─────────────────────────────────────────────────────────────
-# DECADES
-# ─────────────────────────────────────────────────────────────
-def _decades():
-    c1, c2 = st.columns(2)
-    with c1: decade = st.selectbox('Decade', list(DECADES.keys()), key='dec_decade')
-    with c2: media  = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='dec_media')
-    min_r = st.slider('Min rating', 0.0, 9.0, 7.0, 0.5, key='dec_rating')
-
-    if st.button('🕰️ Explore Decade', type='primary', key='btn_decade'):
-        yr_from, yr_to = DECADES[decade]
-        with st.spinner('Loading...'):
+    with c1: lang  = st.selectbox('Language', list(LANGUAGES.keys()), key='lang_lang_sel')
+    with c2: media = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='lang_media_sel')
+    min_r    = st.slider('Min rating', 0.0, 9.0, 6.0, 0.5, key='lang_rating_sl')
+    yr_range = st.slider('Year range', 1900, 2026, (2000, 2026), key='lang_years_sl')
+    if st.button('🌐 Find', type='primary', key='btn_lang'):
+        lang_code = LANGUAGES.get(lang)
+        if not lang_code: st.error('Select a language.'); return
+        with st.spinner('Searching...'):
             medias = ['movie', 'tv'] if media == 'All' else ['tv' if '📺' in media else 'movie']
             rows = []; seen = set()
             for m in medias:
-                items = tmdb_service.fetch_by_decade(yr_from, yr_to, m, min_r)
+                items = tmdb_service.fetch_with_variety(
+                    'discover/' + m,
+                    {'with_original_language': lang_code, 'sort_by': 'popularity.desc', 'vote_count.gte': 20},
+                    page_pool=5)
                 for item in items:
                     row = tmdb_service.build_row(item, m)
-                    if row['title'] not in seen:
-                        seen.add(row['title']); rows.append(row)
+                    t   = row.get('title', '')
+                    if t in seen: continue
+                    if row['rating'] < min_r: continue
+                    try:
+                        y = int(row['year'])
+                        if not (yr_range[0] <= y <= yr_range[1]): continue
+                    except (ValueError, TypeError): continue
+                    seen.add(t); rows.append(row)
             if rows:
-                rdf   = (pd.DataFrame(rows).drop_duplicates('tmdb_id')
-                         .sort_values('rating', ascending=False)
-                         .head(40).reset_index(drop=True))
-                label = '🕰️ Best of ' + decade + ' (' + str(yr_from) + '-' + str(yr_to) + ')'
-                st.session_state['br_decade'] = {'df': rdf, 'label': label}
-                st.session_state['card_page_br_decade'] = 1
+                rdf = pd.DataFrame(rows).drop_duplicates('tmdb_id').sample(frac=1).head(20).reset_index(drop=True)
+                st.session_state['disc_lang_res'] = {'df': rdf, 'label': '🌐 ' + lang}
             else:
-                st.session_state['br_decade'] = None
-
-    d = _safe('br_decade')
+                st.session_state['disc_lang_res'] = {'df': None, 'label': ''}
+    d = _safe('disc_lang_res')
     if d:
-        render_cards(d['df'], d['label'], max_cards=10, key_context='br_decade')
-    elif d is None and 'br_decade' in st.session_state:
-        st.info('No results.')
+        if d.get('df') is not None:
+            render_cards(d['df'], d['label'], max_cards=10, key_context='disc_lang')
+        else:
+            st.info('No results found.')
 
 
-# ─────────────────────────────────────────────────────────────
-# COLLECTIONS
-# ─────────────────────────────────────────────────────────────
-def _collections(user_id, profile, is_on):
-    st.markdown('Search any franchise — detects official collections automatically.')
-    st.caption('Try: Avengers, KGF, Lord of the Rings, Harry Potter, Baahubali, John Wick')
-
-    c1, c2 = st.columns([4, 1])
+def _cast(user_id, profile, is_on):
+    st.caption('Search by actor or director name — smart search understands "Nolan movies", "films by Tarantino"')
+    c1, c2 = st.columns([3, 1])
     with c1:
-        query = st.text_input('Franchise name',
-                              placeholder='e.g. Lord of the Rings, KGF...',
-                              label_visibility='collapsed', key='col_query')
+        name = st.text_input('Actor/Director', placeholder='e.g. Christopher Nolan, Priyanka Chopra',
+                             label_visibility='collapsed', key='cast_name_inp')
     with c2:
-        search = st.button('🎬 Find', use_container_width=True,
-                           type='primary', key='btn_col')
+        search = st.button('🎬 Search', use_container_width=True, type='primary', key='btn_cast')
+    c3, c4 = st.columns(2)
+    with c3: media = st.selectbox('Type', ['All', '🎬 Movies', '📺 Shows'], key='cast_media_sel')
+    with c4: min_r = st.slider('Min rating', 0.0, 9.0, 6.0, 0.5, key='cast_rating_sl')
 
-    if search and query.strip():
-        with st.spinner('Searching "' + query + '"...'):
-            result = tmdb_service.smart_search(query)
-            rows   = result['results']
-            if not rows:
-                st.session_state['br_col'] = None
-            else:
-                rdf = pd.DataFrame(rows).drop_duplicates('tmdb_id').reset_index(drop=True)
-                ctx = user_service.get_profile_context(user_id) if is_on else ''
+    if search and name.strip():
+        with st.spinner('Searching "' + name + '"...'):
+            results = tmdb_service.fetch_by_cast(name)
+            if results:
+                rdf = pd.DataFrame([tmdb_service.build_row(i, i.get('media_type', 'movie')) for i in results])
+                if '🎬' in media: rdf = rdf[rdf['media'] == 'movie']
+                if '📺' in media: rdf = rdf[rdf['media'] == 'tv']
+                rdf  = rdf[rdf['rating'] >= min_r].head(20).reset_index(drop=True)
                 note = ''
                 try:
-                    if result['type'] == 'collection':
-                        note = ai_service.collection_overview(
-                            result['collection']['name'], rdf['title'].tolist(), ctx)
-                    elif result['type'] == 'person':
-                        note = ai_service.about_person(result['person_name'] or query, ctx)
-                    else:
-                        note = ai_service.collection_overview(
-                            query, rdf['title'].tolist()[:8], ctx)
+                    ctx  = user_service.get_profile_context(user_id) if is_on else ''
+                    note = ai_service.about_person(name, ctx)
                 except Exception: note = ''
-
-                label = (
-                    '📚 ' + result['collection']['name'] + ' — ' + str(len(rdf)) + ' films in order'
-                    if result['type'] == 'collection' else
-                    '🎬 Films — ' + (result['person_name'] or query)
-                    if result['type'] == 'person' else
-                    '🔍 Results for "' + query + '"'
-                )
-                st.session_state['br_col'] = {
-                    'df': rdf, 'note': note,
-                    'type': result['type'], 'label': label,
-                }
-                st.session_state['card_page_br_col'] = 1
-
-    d = _safe('br_col')
+                st.session_state['disc_cast_res'] = {'df': rdf, 'label': '🎬 ' + name, 'note': note}
+            else:
+                st.session_state['disc_cast_res'] = {'df': None, 'label': '', 'note': ''}
+    d = _safe('disc_cast_res')
     if d:
-        t = d.get('type', 'results')
-        if t == 'collection': st.success('📚 Found official collection!')
-        elif t == 'person':   st.info('🎬 Showing filmography')
-        else:                 st.info('🔍 Search results')
-        if d.get('note'): st.info('🤖 ' + d['note'])
-        render_cards(d['df'], d['label'], max_cards=10, key_context='br_col')
-    elif d is None and 'br_col' in st.session_state:
-        st.error('No results found.')
+        if d.get('df') is not None:
+            if d.get('note'): st.info('🤖 ' + d['note'])
+            render_cards(d['df'], d['label'], max_cards=10, key_context='disc_cast')
+        else:
+            st.error('No results found.')
+
+
+def _awards(user_id, profile, is_on):
+    c1, c2 = st.columns(2)
+    with c1: award    = st.selectbox('Award', list(AWARD_KEYWORDS.keys()), key='award_award_sel')
+    with c2: yr_range = st.slider('Year range', 1980, 2026, (2010, 2026), key='award_years_sl')
+    if st.button('🏆 Find Winners', type='primary', key='btn_awards'):
+        with st.spinner('Searching...'):
+            rows = []; seen = set()
+            for item in tmdb_service.search_tmdb(AWARD_KEYWORDS[award]):
+                row = tmdb_service.build_row(item, item.get('media_type', 'movie'))
+                try:
+                    y = int(row['year'])
+                    if yr_range[0] <= y <= yr_range[1] and row['title'] not in seen:
+                        seen.add(row['title']); rows.append(row)
+                except (ValueError, TypeError): pass
+            for m in ['movie', 'tv']:
+                data = tmdb_service.tmdb_get('discover/' + m, {
+                    'sort_by': 'vote_average.desc', 'vote_count.gte': 500,
+                    'page': random.randint(1, 3)})
+                for item in data.get('results', []):
+                    row = tmdb_service.build_row(item, m)
+                    try:
+                        y = int(row['year'])
+                        if yr_range[0] <= y <= yr_range[1] and row['title'] not in seen:
+                            seen.add(row['title']); rows.append(row)
+                    except (ValueError, TypeError): pass
+            if rows:
+                rdf  = pd.DataFrame(rows).drop_duplicates('tmdb_id').sort_values('rating', ascending=False).head(20).reset_index(drop=True)
+                note = ''
+                try:
+                    ctx  = user_service.get_profile_context(user_id) if is_on else ''
+                    note = ai_service.award_intro(award, ctx)
+                except Exception: note = ''
+                st.session_state['disc_award_res'] = {'df': rdf, 'label': '🏆 ' + award, 'note': note}
+            else:
+                st.session_state['disc_award_res'] = {'df': None, 'label': '', 'note': ''}
+    d = _safe('disc_award_res')
+    if d:
+        if d.get('df') is not None:
+            if d.get('note'): st.info('🏆 ' + d['note'])
+            render_cards(d['df'], d['label'], max_cards=10, key_context='disc_award')
+        else:
+            st.info('No results found.')
+
+
+def _runtime():
+    c1, c2 = st.columns(2)
+    with c1: runtime_sel = st.selectbox('Runtime', list(RUNTIME_OPTS.keys()), key='rt_sel_sel')
+    with c2: genre       = st.selectbox('Genre', ['All'] + ALL_GENRES, key='rt_genre_sel')
+    c3, c4 = st.columns(2)
+    with c3: min_r    = st.slider('Min rating', 0.0, 9.0, 7.0, 0.5, key='rt_rating_sl')
+    with c4: yr_range = st.slider('Year range', 1900, 2026, (1990, 2026), key='rt_years_sl')
+    st.caption('💡 Each click shows fresh results.')
+    if st.button('⏱️ Find Movies', type='primary', key='btn_runtime'):
+        min_rt, max_rt = RUNTIME_OPTS[runtime_sel]
+        with st.spinner('Searching...'):
+            params = {'sort_by': 'vote_average.desc', 'vote_count.gte': 50,
+                      'with_runtime.gte': min_rt, 'with_runtime.lte': max_rt,
+                      'vote_average.gte': min_r,
+                      'primary_release_date.gte': str(yr_range[0]) + '-01-01',
+                      'primary_release_date.lte': str(yr_range[1]) + '-12-31'}
+            if genre != 'All' and genre in GENRE_ID_MAP:
+                params['with_genres'] = GENRE_ID_MAP[genre]
+            results = tmdb_service.fetch_with_variety('discover/movie', params, page_pool=6)
+            rows    = [tmdb_service.build_row(i, 'movie') for i in results]
+            if rows:
+                rdf = (pd.DataFrame(rows).drop_duplicates('tmdb_id')
+                       .sort_values('rating', ascending=False).head(40)
+                       .sample(frac=1).head(20).reset_index(drop=True))
+                st.session_state['disc_runtime_res'] = {'df': rdf, 'label': '⏱️ ' + runtime_sel}
+            else:
+                st.session_state['disc_runtime_res'] = {'df': None, 'label': ''}
+    d = _safe('disc_runtime_res')
+    if d:
+        if d.get('df') is not None:
+            render_cards(d['df'], d['label'], max_cards=10, key_context='disc_runtime')
+        else:
+            st.info('No results found — try adjusting filters.')

@@ -1,9 +1,13 @@
 # ══════════════════════════════════════════════════════════════
-# services/tmdb_service.py — FIXED + OPTIMISED
-# Better search: keyword-based, fuzzy, collection-aware
-# LOTR / Harry Potter / franchise detection built in
+# services/tmdb_service.py — SMART SEARCH FIXED
+# Intent-aware search:
+# - "From 2022" → searches "From" as TV show, year=2022 as filter
+# - "Dark Knight 2008" → searches "Dark Knight", year hint only
+# - Prioritises exact title matches over partial matches
+# - TV shows ranked higher when query implies series
 # ══════════════════════════════════════════════════════════════
 
+import re
 import requests
 import random
 import logging
@@ -20,9 +24,6 @@ from database.queries import get_cached_response, set_cached_response
 
 logger = logging.getLogger(__name__)
 
-# ─────────────────────────────────────────────────────────────
-# SECTION 1 — SESSION WITH CONNECTION POOLING
-# ─────────────────────────────────────────────────────────────
 _session = None
 
 def get_session() -> requests.Session:
@@ -40,24 +41,17 @@ def get_session() -> requests.Session:
     return _session
 
 
-# ─────────────────────────────────────────────────────────────
-# SECTION 2 — BASE REQUEST WITH CACHE
-# ─────────────────────────────────────────────────────────────
 def tmdb_get(endpoint: str, params: dict = {}, ttl: int = None) -> dict:
     if ttl is None:
         ttl = CACHE_TTL_POPULAR
-
     cache_key = endpoint + '|' + '|'.join(
         str(k) + '=' + str(v) for k, v in sorted(params.items())
     )
-
     cached = get_cached_response(cache_key)
     if cached is not None:
         return cached
-
     url        = TMDB_BASE_URL + '/' + endpoint
     all_params = {'api_key': TMDB_API_KEY, **params}
-
     try:
         response = get_session().get(url, params=all_params, timeout=8)
         response.raise_for_status()
@@ -75,9 +69,6 @@ def tmdb_get(endpoint: str, params: dict = {}, ttl: int = None) -> dict:
         return {}
 
 
-# ─────────────────────────────────────────────────────────────
-# SECTION 3 — ROW BUILDER
-# ─────────────────────────────────────────────────────────────
 def build_row(item: dict, media_override: str = None) -> dict:
     media       = media_override or item.get('media_type', 'movie')
     title       = item.get('title') or item.get('name') or 'Unknown'
@@ -87,7 +78,6 @@ def build_row(item: dict, media_override: str = None) -> dict:
     genres_list = [GENRE_MAP.get(gid, '') for gid in genre_ids if gid in GENRE_MAP]
     genres_str  = ', '.join(g for g in genres_list[:3] if g)
     poster      = item.get('poster_path', '')
-
     return {
         'tmdb_id':     item.get('id'),
         'title':       title,
@@ -109,121 +99,240 @@ def build_row(item: dict, media_override: str = None) -> dict:
 
 
 # ─────────────────────────────────────────────────────────────
-# SECTION 4 — SMART KEYWORD SEARCH (FIXED)
-# Searches by keyword, finds collections, handles franchises
+# INTENT PARSER
+# Extracts clean title + year hint + media hint from raw query
+# Examples:
+#   "From 2022"           → title="From", year=2022, media_hint="tv"
+#   "Dark Knight 2008"    → title="Dark Knight", year=2008, media_hint=None
+#   "Breaking Bad series" → title="Breaking Bad", year=None, media_hint="tv"
+#   "Inception movie"     → title="Inception", year=None, media_hint="movie"
 # ─────────────────────────────────────────────────────────────
-
-def smart_search(query: str, media_filter: str = 'All') -> dict:
+def parse_query_intent(query: str) -> dict:
     """
-    Full smart search — tries multiple strategies in order:
-    1. TMDB collection search (finds Lord of the Rings, Harry Potter etc.)
-    2. Multi-search (movies + shows)
-    3. Keyword search via discover
-    4. Person search (returns their filmography)
-
     Returns: {
-        'type': 'collection' | 'results' | 'person',
-        'collection': dict or None,
-        'results': list of row dicts,
-        'person_name': str or None,
+        'clean_title': str,   # title with year/media words stripped
+        'year_hint': int|None,
+        'media_hint': 'tv'|'movie'|None,
+        'original': str
     }
     """
-    query = query.strip()
-    rows  = []
-    seen  = set()
+    q = query.strip()
 
-    def add_row(item, media):
+    # Extract year (4 digits between 1900-2030)
+    year_match = re.search(r'\b(19[0-9]{2}|20[0-2][0-9]|2030)\b', q)
+    year_hint  = int(year_match.group(1)) if year_match else None
+    clean      = re.sub(r'\b(19[0-9]{2}|20[0-2][0-9]|2030)\b', '', q).strip()
+
+    # Extract media type hints
+    tv_keywords    = ['series', 'show', 'webseries', 'web series', 'tv show',
+                      'season', 'episodes', 'sitcom', 'anime', 'miniseries']
+    movie_keywords = ['movie', 'film', 'cinema', 'bollywood', 'hollywood']
+
+    media_hint = None
+    for kw in tv_keywords:
+        if kw in clean.lower():
+            media_hint = 'tv'
+            clean = re.sub(re.escape(kw), '', clean, flags=re.IGNORECASE).strip()
+            break
+    if not media_hint:
+        for kw in movie_keywords:
+            if kw in clean.lower():
+                media_hint = 'movie'
+                clean = re.sub(re.escape(kw), '', clean, flags=re.IGNORECASE).strip()
+                break
+
+    # Clean up extra spaces and punctuation
+    clean = re.sub(r'\s+', ' ', clean).strip(' ,.-')
+
+    return {
+        'clean_title': clean or q,
+        'year_hint':   year_hint,
+        'media_hint':  media_hint,
+        'original':    q,
+    }
+
+
+def _score_result(item: dict, clean_title: str, year_hint: int,
+                  media_hint: str) -> float:
+    """
+    Scores a TMDB result for relevance to the parsed intent.
+    Higher = better match.
+    """
+    title    = (item.get('title') or item.get('name') or '').lower()
+    query_lc = clean_title.lower()
+    score    = 0.0
+
+    # Exact title match is king
+    if title == query_lc:
+        score += 100
+    elif title.startswith(query_lc):
+        score += 60
+    elif query_lc in title:
+        score += 30
+
+    # Year match bonus
+    date_str = item.get('release_date') or item.get('first_air_date') or ''
+    item_year = int(date_str[:4]) if date_str and len(date_str) >= 4 else None
+    if year_hint and item_year:
+        if item_year == year_hint:
+            score += 40
+        elif abs(item_year - year_hint) == 1:
+            score += 10
+
+    # Media type match bonus
+    media = item.get('media_type', 'movie')
+    if media_hint and media == media_hint:
+        score += 25
+    elif media_hint and media != media_hint:
+        score -= 20
+
+    # Popularity and vote weight (minor)
+    score += min(float(item.get('vote_count', 0)) / 1000, 5)
+    score += min(float(item.get('popularity', 0)) / 100, 3)
+
+    return score
+
+
+# ─────────────────────────────────────────────────────────────
+# SMART SEARCH — INTENT AWARE
+# ─────────────────────────────────────────────────────────────
+def smart_search(query: str, media_filter: str = 'All') -> dict:
+    """
+    Intent-aware smart search.
+    "From 2022" → finds the TV show "From" (2022), not a concert
+    "Dark Knight" → finds the movie
+    "Harry Potter" → finds official collection
+    """
+    intent = parse_query_intent(query)
+    clean  = intent['clean_title']
+    year   = intent['year_hint']
+    mhint  = intent['media_hint']
+
+    # Apply media_filter from UI if stronger than intent hint
+    if media_filter == '🎬 Movies':
+        mhint = 'movie'
+    elif media_filter == '📺 Shows':
+        mhint = 'tv'
+
+    rows = []
+    seen = set()
+
+    def add_item(item, media):
         row = build_row(item, media)
         t   = row.get('title', '')
-        if t and t not in seen and row.get('vote_count', 0) >= 5:
+        if t and t not in seen and row.get('vote_count', 0) >= 2:
             seen.add(t)
             rows.append(row)
 
-    # ── Strategy 1: Collection search ────────────────────────
-    coll_data = tmdb_get('search/collection', {'query': query}, CACHE_TTL_DETAILS)
-    colls     = coll_data.get('results', [])
-    if colls:
-        best_coll  = colls[0]
-        parts_data = tmdb_get('collection/' + str(best_coll['id']), {}, CACHE_TTL_DETAILS)
-        parts      = parts_data.get('parts', [])
-        coll_rows  = []
-        for item in parts:
-            item['media_type'] = 'movie'
-            coll_rows.append(build_row(item, 'movie'))
-        if coll_rows:
-            coll_rows.sort(key=lambda r: r.get('year', '0'))
-            return {
-                'type':        'collection',
-                'collection':  {'name': best_coll.get('name', query), 'id': best_coll['id']},
-                'results':     coll_rows,
-                'person_name': None,
-            }
+    # ── Step 1: Collection search (Harry Potter, LOTR etc.) ──
+    # Only if no year hint (year hints usually mean specific title, not franchise)
+    if not year:
+        coll_data = tmdb_get('search/collection', {'query': clean}, CACHE_TTL_DETAILS)
+        colls     = coll_data.get('results', [])
+        if colls:
+            best_coll  = colls[0]
+            parts_data = tmdb_get('collection/' + str(best_coll['id']), {}, CACHE_TTL_DETAILS)
+            parts      = parts_data.get('parts', [])
+            if len(parts) >= 2:  # Only treat as collection if 2+ parts
+                coll_rows = []
+                for item in parts:
+                    item['media_type'] = 'movie'
+                    coll_rows.append(build_row(item, 'movie'))
+                coll_rows.sort(key=lambda r: r.get('year', '0'))
+                return {
+                    'type':        'collection',
+                    'collection':  {'name': best_coll.get('name', clean), 'id': best_coll['id']},
+                    'results':     coll_rows,
+                    'person_name': None,
+                    'intent':      intent,
+                }
 
-    # ── Strategy 2: Multi search ──────────────────────────────
-    multi_data = tmdb_get('search/multi', {'query': query, 'page': 1}, CACHE_TTL_DETAILS)
-    multi_data2= tmdb_get('search/multi', {'query': query, 'page': 2}, CACHE_TTL_DETAILS)
-    all_multi  = multi_data.get('results', []) + multi_data2.get('results', [])
+    # ── Step 2: Direct title search with media hint ───────────
+    # Search TV first if hint says TV, movie first if movie hint
+    search_order = []
+    if mhint == 'tv':
+        search_order = ['tv', 'movie']
+    elif mhint == 'movie':
+        search_order = ['movie', 'tv']
+    else:
+        search_order = ['multi']
 
-    person_result = None
-    for item in all_multi:
-        mt = item.get('media_type', '')
-        if mt == 'person':
-            if not person_result:
-                person_result = item
-        elif mt in ('movie', 'tv'):
-            if media_filter == '🎬 Movies' and mt != 'movie': continue
-            if media_filter == '📺 Shows'  and mt != 'tv':    continue
-            add_row(item, mt)
+    all_candidates = []
 
-    # ── Strategy 3: Keyword/discover search ───────────────────
-    # Search by keyword ID for better results
-    kw_data = tmdb_get('search/keyword', {'query': query}, CACHE_TTL_DETAILS)
+    for stype in search_order:
+        for page in [1, 2]:
+            data = tmdb_get('search/' + stype, {'query': clean, 'page': page}, CACHE_TTL_DETAILS)
+            for item in data.get('results', []):
+                mt = item.get('media_type', stype if stype != 'multi' else 'movie')
+                if mt == 'person':
+                    continue
+                if stype != 'multi':
+                    item['media_type'] = stype
+                    mt = stype
+                score = _score_result(item, clean, year, mhint)
+                all_candidates.append((score, item, mt))
+
+    # Sort by score descending
+    all_candidates.sort(key=lambda x: x[0], reverse=True)
+
+    for score, item, mt in all_candidates:
+        add_item(item, mt)
+
+    # ── Step 3: Keyword search for more results ───────────────
+    kw_data = tmdb_get('search/keyword', {'query': clean}, CACHE_TTL_DETAILS)
     kw_list = kw_data.get('results', [])
     if kw_list:
         kw_ids = ','.join(str(k['id']) for k in kw_list[:3])
-        for media in (['movie', 'tv'] if media_filter == 'All' else
-                      ['movie'] if '🎬' in media_filter else ['tv']):
+        for mt in (['tv', 'movie'] if not mhint else [mhint]):
             kw_disc = tmdb_get(
-                'discover/' + media,
+                'discover/' + mt,
                 {'with_keywords': kw_ids, 'sort_by': 'popularity.desc', 'page': 1},
                 CACHE_TTL_DETAILS
             )
             for item in kw_disc.get('results', []):
-                add_row(item, media)
+                add_item(item, mt)
 
-    # ── Strategy 4: Movie + TV title search ───────────────────
-    for stype in (['movie', 'tv'] if media_filter == 'All' else
-                  ['movie'] if '🎬' in media_filter else ['tv']):
-        for page in [1, 2]:
-            s_data = tmdb_get('search/' + stype, {'query': query, 'page': page}, CACHE_TTL_DETAILS)
-            for item in s_data.get('results', []):
-                add_row(item, stype)
+    # ── Step 4: Person fallback ───────────────────────────────
+    if not rows:
+        person_data = tmdb_get('search/person', {'query': clean, 'page': 1}, CACHE_TTL_DETAILS)
+        people      = person_data.get('results', [])
+        if people:
+            person    = people[0]
+            credits   = tmdb_get('person/' + str(person['id']) + '/combined_credits',
+                                 {}, CACHE_TTL_DETAILS)
+            cast_items = sorted(credits.get('cast', []),
+                                key=lambda x: x.get('vote_count', 0), reverse=True)[:20]
+            for item in cast_items:
+                mt = item.get('media_type', 'movie')
+                add_item(item, mt)
+            return {
+                'type':        'person',
+                'collection':  None,
+                'results':     rows[:20],
+                'person_name': person.get('name', clean),
+                'intent':      intent,
+            }
 
-    # ── If only person found ──────────────────────────────────
-    if not rows and person_result:
-        credits = tmdb_get(
-            'person/' + str(person_result['id']) + '/combined_credits', {},
-            CACHE_TTL_DETAILS
-        )
-        for item in sorted(credits.get('cast', []),
-                           key=lambda x: x.get('vote_count', 0), reverse=True)[:20]:
-            mt = item.get('media_type', 'movie')
-            add_row(item, mt)
-        return {
-            'type':        'person',
-            'collection':  None,
-            'results':     rows,
-            'person_name': person_result.get('name', query),
-        }
-
-    # Sort by popularity then rating
-    rows.sort(key=lambda r: (r.get('popularity', 0) * 0.3 + r.get('rating', 0) * 0.7), reverse=True)
+    # Sort final results — exact matches first
+    rows.sort(
+        key=lambda r: _score_result(
+            {'title': r.get('title'), 'name': r.get('title'),
+             'release_date': r.get('year', '') + '-01-01',
+             'first_air_date': r.get('year', '') + '-01-01',
+             'media_type': r.get('media', 'movie'),
+             'vote_count': r.get('vote_count', 0),
+             'popularity': r.get('popularity', 0)},
+            clean, year, mhint
+        ),
+        reverse=True
+    )
 
     return {
         'type':        'results',
         'collection':  None,
         'results':     rows[:30],
         'person_name': None,
+        'intent':      intent,
     }
 
 
@@ -242,10 +351,6 @@ def fetch_collection(collection_id: int) -> dict:
     return tmdb_get('collection/' + str(collection_id), {}, CACHE_TTL_DETAILS)
 
 
-# ─────────────────────────────────────────────────────────────
-# SECTION 5 — DISCOVERY FUNCTIONS
-# ─────────────────────────────────────────────────────────────
-
 def fetch_popular(media: str = 'movie', pages: int = 5) -> list:
     results = []
     for page in range(1, pages + 1):
@@ -254,25 +359,13 @@ def fetch_popular(media: str = 'movie', pages: int = 5) -> list:
     return results
 
 
-def fetch_trending(media: str = 'all', time_window: str = 'week', page: int = 1) -> list:
-    """Fetch trending — supports pagination for next/prev."""
-    # Trending endpoint doesn't support page param — fetch multiple and slice
+def fetch_trending(media: str = 'all', time_window: str = 'week') -> list:
     data = tmdb_get('trending/' + media + '/' + time_window, {}, CACHE_TTL_TRENDING)
-    results = data.get('results', [])
-    # Simulate pagination by slicing
-    per_page = 10
-    start    = (page - 1) * per_page
-    end      = start + per_page
-    return results[start:end] if start < len(results) else results[:per_page]
+    return data.get('results', [])
 
 
 def fetch_top_rated_page(media: str = 'movie', year: int = None, page: int = 1) -> list:
-    """Fetch top rated with proper pagination."""
-    params = {
-        'sort_by':       'vote_average.desc',
-        'vote_count.gte': 100,
-        'page':           page,
-    }
+    params = {'sort_by': 'vote_average.desc', 'vote_count.gte': 100, 'page': page}
     if year:
         key = 'primary_release_year' if media == 'movie' else 'first_air_date_year'
         params[key] = year
@@ -352,10 +445,6 @@ def fetch_by_cast(person_name: str) -> list:
     return sorted(items, key=lambda x: x.get('vote_average', 0), reverse=True)
 
 
-# ─────────────────────────────────────────────────────────────
-# SECTION 6 — DETAIL FUNCTIONS (with safe provider parsing)
-# ─────────────────────────────────────────────────────────────
-
 def fetch_details(tmdb_id: int, media: str = 'movie') -> dict:
     endpoint = ('movie/' if media == 'movie' else 'tv/') + str(tmdb_id)
     return tmdb_get(endpoint, {}, CACHE_TTL_DETAILS)
@@ -367,18 +456,13 @@ def fetch_credits(tmdb_id: int, media: str = 'movie') -> dict:
 
 
 def fetch_watch_providers(tmdb_id: int, media: str = 'movie', region: str = None) -> dict:
-    """
-    FIXED: Safely parses provider data.
-    TMDB returns provider_name not name in some responses.
-    """
     region   = region or DEFAULT_REGION
     endpoint = ('movie/' if media == 'movie' else 'tv/') + str(tmdb_id) + '/watch/providers'
     data     = tmdb_get(endpoint, {}, CACHE_TTL_PROVIDERS)
     results  = data.get('results', {})
     regional = results.get(region) or results.get('US') or {}
 
-    def clean_providers(plist: list) -> list:
-        """Normalise provider list — ensure each item has 'name' key."""
+    def clean_providers(plist):
         cleaned = []
         for p in plist:
             if isinstance(p, dict):
@@ -397,15 +481,11 @@ def fetch_watch_providers(tmdb_id: int, media: str = 'movie', region: str = None
     }
 
 
-# ─────────────────────────────────────────────────────────────
-# SECTION 7 — DATASET BUILDER
-# ─────────────────────────────────────────────────────────────
 def build_dataset(pages: int = 8) -> list:
     raw_items = []
     raw_items.extend(fetch_popular('movie', pages=pages))
     raw_items.extend(fetch_popular('tv',    pages=pages))
     raw_items.extend(fetch_trending('all', 'week'))
-
     for year in [2025, 2026]:
         for media in ['movie', 'tv']:
             key  = 'primary_release_year' if media == 'movie' else 'first_air_date_year'
@@ -415,7 +495,6 @@ def build_dataset(pages: int = 8) -> list:
                 CACHE_TTL_POPULAR
             )
             raw_items.extend(data.get('results', []))
-
     rows = []
     seen = set()
     for item in raw_items:
@@ -425,6 +504,5 @@ def build_dataset(pages: int = 8) -> list:
         if row['tmdb_id'] not in seen and row['vote_count'] >= 10:
             seen.add(row['tmdb_id'])
             rows.append(row)
-
     logger.info('Dataset built: %d unique titles', len(rows))
     return rows

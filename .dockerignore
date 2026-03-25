@@ -1,0 +1,53 @@
+# ══════════════════════════════════════════════════════════════
+# .dockerignore — ReelGenie
+# Keeps Docker build context small and fast
+# ══════════════════════════════════════════════════════════════
+
+# Secrets — NEVER include in image
+.env
+*.pem
+*.key
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyc
+.Python
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+env/
+.local/
+
+# Streamlit local config (we set it in Dockerfile)
+.streamlit/secrets.toml
+
+# Git
+.git/
+.gitignore
+
+# Docker files themselves (not needed inside image)
+Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Dev/test files
+*.md
+tests/
+test_*.py
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/

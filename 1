@@ -1,0 +1,85 @@
+# ══════════════════════════════════════════════════════════════
+# docker-compose.yml — ReelGenie
+# Runs the app + MySQL in containers together
+# Usage:
+#   docker compose up -d          ← start everything
+#   docker compose down           ← stop everything
+#   docker compose logs -f app    ← live logs
+#   docker compose restart app    ← restart after code change
+# ══════════════════════════════════════════════════════════════
+
+services:
+
+  # ── MySQL Database ─────────────────────────────────────────
+  db:
+    image: mysql:8.0
+    container_name: reelgenie_db
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE:      reelgenie
+      MYSQL_USER:          reelgenie_user
+      MYSQL_PASSWORD:      ${DB_PASSWORD}
+    volumes:
+      # Persist DB data — survives container restarts
+      - mysql_data:/var/lib/mysql
+      # Auto-run setup on first start
+      - ./setup_mysql.sql:/docker-entrypoint-initdb.d/setup.sql:ro
+    ports:
+      - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost",
+             "-u", "reelgenie_user", "--password=${DB_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ── ReelGenie App ──────────────────────────────────────────
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: reelgenie_app
+    restart: always
+    ports:
+      - "8501:8501"
+    environment:
+      # AI
+      GROQ_API_KEY:   ${GROQ_API_KEY}
+      GROQ_MODEL:     ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      # Keep Gemini vars empty so settings.py doesn't error
+      GEMINI_API_KEY: ""
+      GEMINI_MODEL:   ""
+      # TMDB
+      TMDB_API_KEY:    ${TMDB_API_KEY}
+      TMDB_BASE_URL:   https://api.themoviedb.org/3
+      TMDB_IMAGE_BASE: https://image.tmdb.org/t/p
+      # DB — points to the db service above
+      DB_HOST:     db
+      DB_PORT:     3306
+      DB_NAME:     reelgenie
+      DB_USER:     reelgenie_user
+      DB_PASSWORD: ${DB_PASSWORD}
+      # App
+      APP_NAME:       ReelGenie
+      APP_ENV:        production
+      APP_SECRET_KEY: ${APP_SECRET_KEY}
+      DEFAULT_REGION:   IN
+      DEFAULT_LANGUAGE: en-IN
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      # Session files persist across restarts
+      - session_data:/tmp/reelgenie_sessions
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+volumes:
+  mysql_data:
+  session_data:

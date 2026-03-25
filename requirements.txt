@@ -1,14 +1,13 @@
 # ══════════════════════════════════════════════════════════════
 # ReelGenie — requirements.txt
-# No pinned versions — installs faster, fewer conflicts
-# Install: pip install -r requirements.txt
+# Updated: Gemini replaced with Groq
 # ══════════════════════════════════════════════════════════════
 
 # Web framework
 streamlit
-
-# AI — Gemini
-google-generativeai
+streamlit-js-eval
+# AI — Groq (Llama 3.3 70B)
+groq
 
 # TMDB / HTTP
 requests

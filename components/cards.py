@@ -1,7 +1,11 @@
 # ══════════════════════════════════════════════════════════════
-# components/cards.py — FIXED
-# Unique keys: uses page + section + index + title hash
-# No duplicate key errors across tabs or pages
+# components/cards.py — SIMPLE AND CORRECT
+#
+# Approach: DB is always the source of truth.
+# On every render, read state from DB for each card.
+# On click, write to DB, then st.rerun().
+# No session_state for button states at all.
+# Widget keys: tmdb_id + page_context (stable, never change)
 # ══════════════════════════════════════════════════════════════
 
 import streamlit as st
@@ -14,19 +18,31 @@ from services import user_service
 from services.tmdb_service import fetch_watch_providers
 
 
+def _card_key(tmdb_id, title: str, page_ctx: str, btn: str) -> str:
+    """
+    Unique widget key per button per card per page context.
+    page_ctx differentiates same movie appearing on multiple sections.
+    """
+    if tmdb_id:
+        base = str(tmdb_id)
+    else:
+        base = hashlib.md5(title.encode()).hexdigest()[:10]
+    return page_ctx + '_' + base + '_' + btn
+
+
 def _make_key(prefix: str, title: str) -> str:
-    """
-    Creates a globally unique key for a card.
-    Uses a short hash of the full prefix+title to avoid collisions
-    when the same title appears in multiple sections/tabs.
-    """
-    raw  = prefix + '|' + title
-    h    = hashlib.md5(raw.encode()).hexdigest()[:8]
-    safe = ''.join(c for c in title if c.isalnum())[:12]
+    """Used externally (e.g. for_you.py summary buttons)."""
+    raw  = prefix + '||' + title
+    h    = hashlib.md5(raw.encode()).hexdigest()[:12]
+    safe = ''.join(c for c in title if c.isalnum())[:10]
     return safe + '_' + h
 
 
-def movie_card(row: dict, show_ott: bool = False, key_prefix: str = '') -> None:
+# ─────────────────────────────────────────────────────────────
+# SINGLE CARD
+# ─────────────────────────────────────────────────────────────
+def movie_card(row: dict, show_ott: bool = False,
+               page_ctx: str = 'default') -> None:
     user_id  = get_user_id()
     title    = str(row.get('title', ''))
     year     = str(row.get('year', ''))
@@ -37,8 +53,6 @@ def movie_card(row: dict, show_ott: bool = False, key_prefix: str = '') -> None:
     poster   = str(row.get('poster_sm', ''))
     tmdb_id  = row.get('tmdb_id')
 
-    base_key = _make_key(key_prefix, title)
-
     col_poster, col_info = st.columns([1, 5])
 
     with col_poster:
@@ -46,8 +60,9 @@ def movie_card(row: dict, show_ott: bool = False, key_prefix: str = '') -> None:
             st.image(poster, width=70)
         else:
             st.markdown(
-                '<div style="width:70px;height:100px;background:#2D2B55;border-radius:6px;'
-                'display:flex;align-items:center;justify-content:center;font-size:24px">'
+                '<div style="width:70px;height:100px;background:#2D2B55;'
+                'border-radius:6px;display:flex;align-items:center;'
+                'justify-content:center;font-size:24px">'
                 + media_icon(media) + '</div>',
                 unsafe_allow_html=True
             )
@@ -59,17 +74,20 @@ def movie_card(row: dict, show_ott: bool = False, key_prefix: str = '') -> None:
             '<span style="font-size:15px;font-weight:600;color:#E8E8F0">' + title + '</span>'
             '<span style="color:#888;font-size:12px;margin-left:8px">(' + year + ')</span>'
             '<span style="color:' + r_color + ';font-size:12px;margin-left:8px">⭐ ' + str(rating) + '</span>'
-            '<span style="background:#2D2B55;color:#A89EFF;padding:1px 6px;border-radius:8px;'
-            'font-size:10px;margin-left:8px">' + media_icon(media) + ' ' + media_label(media) + '</span>'
+            '<span style="background:#2D2B55;color:#A89EFF;padding:1px 6px;'
+            'border-radius:8px;font-size:10px;margin-left:8px">'
+            + media_icon(media) + ' ' + media_label(media) + '</span>'
             '</div>',
             unsafe_allow_html=True
         )
         if genres:
-            st.markdown('<div style="font-size:11px;color:#666;margin-bottom:4px">' + genres + '</div>',
-                        unsafe_allow_html=True)
+            st.markdown(
+                '<div style="font-size:11px;color:#666;margin-bottom:4px">'
+                + genres + '</div>', unsafe_allow_html=True)
         if overview:
-            st.markdown('<div style="font-size:12px;color:#aaa;line-height:1.5;margin-bottom:6px">'
-                        + overview + '</div>', unsafe_allow_html=True)
+            st.markdown(
+                '<div style="font-size:12px;color:#aaa;line-height:1.5;margin-bottom:6px">'
+                + overview + '</div>', unsafe_allow_html=True)
         if show_ott and tmdb_id:
             try:
                 providers = fetch_watch_providers(tmdb_id, media)
@@ -77,97 +95,108 @@ def movie_card(row: dict, show_ott: bool = False, key_prefix: str = '') -> None:
             except Exception:
                 pass
         if user_id:
-            _action_buttons(title, tmdb_id, media, user_id, base_key)
+            _action_buttons(title, tmdb_id, media, user_id, page_ctx)
 
-    st.markdown('<hr style="border:none;border-top:1px solid #2D2B55;margin:6px 0"/>',
-                unsafe_allow_html=True)
+    st.markdown(
+        '<hr style="border:none;border-top:1px solid #2D2B55;margin:6px 0"/>',
+        unsafe_allow_html=True
+    )
 
 
+# ─────────────────────────────────────────────────────────────
+# ACTION BUTTONS
+#
+# DB is the single source of truth.
+# Read state from DB on every render — no caching.
+# On click: write to DB → st.rerun() → re-read from DB.
+# This is the only pattern that is always correct in Streamlit.
+#
+# Keys include page_ctx so same movie in two sections
+# gets different widget keys — no duplicate key errors.
+# ─────────────────────────────────────────────────────────────
 def _action_buttons(title: str, tmdb_id, media: str,
-                    user_id: int, base_key: str) -> None:
-    k_liked    = 'st_liked_'    + base_key
-    k_disliked = 'st_disliked_' + base_key
-    k_wl       = 'st_wl_'       + base_key
-    k_watched  = 'st_watched_'  + base_key
+                    user_id: int, page_ctx: str = 'default') -> None:
 
-    if k_liked not in st.session_state:
-        try:
-            s = user_service.get_title_states(user_id, title)
-            st.session_state[k_liked]    = s.get('liked',        False)
-            st.session_state[k_disliked] = s.get('disliked',     False)
-            st.session_state[k_wl]       = s.get('in_watchlist', False)
-            st.session_state[k_watched]  = s.get('watched',      False)
-        except Exception:
-            st.session_state[k_liked]    = False
-            st.session_state[k_disliked] = False
-            st.session_state[k_wl]       = False
-            st.session_state[k_watched]  = False
-
-    liked    = st.session_state[k_liked]
-    disliked = st.session_state[k_disliked]
-    in_wl    = st.session_state[k_wl]
-    watched  = st.session_state[k_watched]
+    # Read current state from DB on every render
+    try:
+        s = user_service.get_title_states(user_id, title)
+        liked    = bool(s.get('liked',        False))
+        disliked = bool(s.get('disliked',     False))
+        in_wl    = bool(s.get('in_watchlist', False))
+        watched  = bool(s.get('watched',      False))
+    except Exception:
+        liked = disliked = in_wl = watched = False
 
     col1, col2, col3, col4 = st.columns(4)
 
+    # ── LIKE ──────────────────────────────────────────────────
     with col1:
-        if st.button('👍 Liked' if liked else '👍 Like',
-                     key='b_like_'    + base_key,
-                     type='primary' if liked else 'secondary',
-                     use_container_width=True):
+        if st.button(
+            '👍 Liked' if liked else '👍 Like',
+            key  = _card_key(tmdb_id, title, page_ctx, 'lk'),
+            type = 'primary' if liked else 'secondary',
+            use_container_width=True
+        ):
             try:
                 r = user_service.toggle_liked(user_id, title, tmdb_id, media)
-                st.session_state[k_liked] = r['liked']
-                if r['liked']: st.session_state[k_disliked] = False
                 st.toast('👍 Liked!' if r['action'] == 'added' else '↩️ Like removed')
             except Exception as e:
                 st.toast('Error: ' + str(e)[:60])
+            st.rerun()
 
+    # ── DISLIKE ───────────────────────────────────────────────
     with col2:
-        if st.button('👎 Disliked' if disliked else '👎 Dislike',
-                     key='b_dis_'     + base_key,
-                     type='primary' if disliked else 'secondary',
-                     use_container_width=True):
+        if st.button(
+            '👎 Disliked' if disliked else '👎 Dislike',
+            key  = _card_key(tmdb_id, title, page_ctx, 'dk'),
+            type = 'primary' if disliked else 'secondary',
+            use_container_width=True
+        ):
             try:
                 r = user_service.toggle_disliked(user_id, title, tmdb_id, media)
-                st.session_state[k_disliked] = r['disliked']
-                if r['disliked']: st.session_state[k_liked] = False
                 st.toast('👎 Disliked' if r['action'] == 'added' else '↩️ Dislike removed')
             except Exception as e:
                 st.toast('Error: ' + str(e)[:60])
+            st.rerun()
 
+    # ── WATCHLIST ─────────────────────────────────────────────
     with col3:
-        if st.button('✅ Watchlist' if in_wl else '＋ Watchlist',
-                     key='b_wl_'      + base_key,
-                     type='primary' if in_wl else 'secondary',
-                     use_container_width=True):
+        if st.button(
+            '✅ Watchlist' if in_wl else '＋ Watchlist',
+            key  = _card_key(tmdb_id, title, page_ctx, 'wl'),
+            type = 'primary' if in_wl else 'secondary',
+            use_container_width=True
+        ):
             try:
                 r = user_service.toggle_watchlist(user_id, title, tmdb_id, media)
-                st.session_state[k_wl] = r['in_watchlist']
-                st.toast('📝 Added!' if r['action'] == 'added' else '🗑️ Removed from watchlist')
+                st.toast('📝 Added!' if r['action'] == 'added' else '🗑️ Removed')
             except Exception as e:
                 st.toast('Error: ' + str(e)[:60])
+            st.rerun()
 
+    # ── WATCHED ───────────────────────────────────────────────
     with col4:
-        if st.button('✅ Watched' if watched else '👁️ Watched',
-                     key='b_wtch_'    + base_key,
-                     type='primary' if watched else 'secondary',
-                     use_container_width=True):
+        if st.button(
+            '✅ Watched' if watched else '👁️ Watched',
+            key  = _card_key(tmdb_id, title, page_ctx, 'wt'),
+            type = 'primary' if watched else 'secondary',
+            use_container_width=True
+        ):
             try:
                 r = user_service.toggle_watched(user_id, title, tmdb_id, media)
-                st.session_state[k_watched] = r['watched']
-                st.toast('✅ Watched!' if r['action'] == 'added' else '↩️ Removed from watched')
+                st.toast('✅ Watched!' if r['action'] == 'added' else '↩️ Removed')
             except Exception as e:
                 st.toast('Error: ' + str(e)[:60])
+            st.rerun()
 
 
+# ─────────────────────────────────────────────────────────────
+# CARD LIST RENDERER
+# page_ctx passed down to each card for unique widget keys
+# ─────────────────────────────────────────────────────────────
 def render_cards(results, heading: str = '', show_ott: bool = False,
-                 max_cards: int = 10, page: int = 1, key_context: str = '') -> None:
-    """
-    Renders movie cards with pagination built in.
-    max_cards per page, shows prev/next if more results exist.
-    key_context: pass a unique string per section to avoid key collisions.
-    """
+                 max_cards: int = 10, key_context: str = 'default') -> None:
+
     if results is None:
         st.info('No results found.')
         return
@@ -180,57 +209,59 @@ def render_cards(results, heading: str = '', show_ott: bool = False,
         st.info('No results found.')
         return
 
-    # Pagination
-    per_page  = max_cards
     total     = len(rows)
+    per_page  = max_cards
     max_pages = max(1, (total + per_page - 1) // per_page)
 
-    # Page state key — unique per section
-    page_key = 'card_page_' + (key_context or heading[:20].replace(' ', '_'))
+    page_key = 'cp_' + key_context[:30]
     if page_key not in st.session_state:
         st.session_state[page_key] = 1
 
-    current_page = st.session_state[page_key]
-    start        = (current_page - 1) * per_page
-    page_rows    = rows[start:start + per_page]
+    current_page = max(1, min(st.session_state[page_key], max_pages))
+    st.session_state[page_key] = current_page
 
-    # Header with pagination info
+    start     = (current_page - 1) * per_page
+    page_rows = rows[start:start + per_page]
+
     if heading:
         st.markdown(
             '<div style="font-size:15px;font-weight:600;color:#A89EFF;margin:12px 0 4px">'
-            + heading + ' (' + str(total) + ' titles)</div>',
+            + heading + ' (' + str(total) + ')</div>',
             unsafe_allow_html=True
         )
-
     if max_pages > 1:
         st.caption('Page ' + str(current_page) + ' of ' + str(max_pages))
 
-    # Render cards
+    # Pass page_ctx + page number so widget keys include position context
+    ctx = key_context + '_pg' + str(current_page)
     for i, row in enumerate(page_rows):
-        movie_card(row, show_ott=show_ott,
-                   key_prefix=key_context + '_p' + str(current_page) + '_' + str(i))
+        movie_card(row, show_ott=show_ott, page_ctx=ctx + '_' + str(i))
 
-    # Prev / Next buttons
     if max_pages > 1:
-        col_prev, col_info, col_next = st.columns([1, 2, 1])
-        with col_prev:
+        c1, c2, c3 = st.columns([1, 2, 1])
+        with c1:
             if st.button('← Prev', key='prev_' + page_key,
-                         disabled=current_page <= 1, use_container_width=True):
+                         disabled=current_page <= 1,
+                         use_container_width=True):
                 st.session_state[page_key] = current_page - 1
                 st.rerun()
-        with col_info:
+        with c2:
             st.markdown(
                 '<div style="text-align:center;font-size:12px;color:#666;padding-top:6px">'
                 + str(current_page) + ' / ' + str(max_pages) + '</div>',
                 unsafe_allow_html=True
             )
-        with col_next:
+        with c3:
             if st.button('Next →', key='next_' + page_key,
-                         disabled=current_page >= max_pages, use_container_width=True):
+                         disabled=current_page >= max_pages,
+                         use_container_width=True):
                 st.session_state[page_key] = current_page + 1
                 st.rerun()
 
 
+# ─────────────────────────────────────────────────────────────
+# PERSONALISE TOGGLE
+# ─────────────────────────────────────────────────────────────
 def personalise_toggle(section_key: str, profile) -> bool:
     from utils.helpers import personalise_is_on, toggle_personalise
     has_profile = bool(profile and profile.get('top_liked_genres'))
@@ -249,13 +280,18 @@ def personalise_toggle(section_key: str, profile) -> bool:
                 st.rerun()
     with col2:
         if is_on and has_profile:
-            st.markdown('<span style="font-size:12px;color:#A89EFF">🎯 Filtered to: '
-                        + ', '.join(profile.get('top_liked_genres', [])[:3]) + '</span>',
-                        unsafe_allow_html=True)
+            st.markdown(
+                '<span style="font-size:12px;color:#A89EFF">🎯 Filtered to: '
+                + ', '.join(profile.get('top_liked_genres', [])[:3]) + '</span>',
+                unsafe_allow_html=True)
         elif not has_profile:
-            st.markdown('<span style="font-size:12px;color:#666">Like movies in My Profile to enable personalisation</span>',
-                        unsafe_allow_html=True)
+            st.markdown(
+                '<span style="font-size:12px;color:#666">'
+                'Like movies in My Profile to enable personalisation</span>',
+                unsafe_allow_html=True)
         else:
-            st.markdown('<span style="font-size:12px;color:#555">Exploring freely — toggle ON to personalise</span>',
-                        unsafe_allow_html=True)
+            st.markdown(
+                '<span style="font-size:12px;color:#555">'
+                'Exploring freely — toggle ON to personalise</span>',
+                unsafe_allow_html=True)
     return is_on
